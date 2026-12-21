@@ -691,8 +691,13 @@ void VideoOutDriver::Flip(const Request& req) {
             // bbport: parallel Vulkan recording (vk_scheduler.h): command buffer segments.
             if (const u64 submits = Vulkan::Scheduler::recorded_submissions.exchange(0)) {
                 const u64 segments = Vulkan::Scheduler::recorded_segments.exchange(0);
-                std::printf("Recording: %.1f submissions/frame, %.2f command buffers each\n",
-                            frames ? double(submits) / frames : 0.0, double(segments) / submits);
+                // deck: BB_EARLY_SUBMIT: parts sent early (their command buffers are counted
+                // in the submission they belong to).
+                const u64 early = Vulkan::Scheduler::early_submissions.exchange(0);
+                std::printf("Recording: %.1f submissions/frame, %.2f command buffers each, "
+                            "%.1f early parts/frame\n",
+                            frames ? double(submits) / frames : 0.0, double(segments) / submits,
+                            frames ? double(early) / frames : 0.0);
             }
             BbWaitTrace::Report(window);
             // Frame pacing: spread of the guest flip intervals (judder that the mean hides).

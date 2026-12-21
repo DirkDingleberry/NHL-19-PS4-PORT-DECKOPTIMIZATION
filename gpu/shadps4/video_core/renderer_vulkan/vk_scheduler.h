@@ -737,6 +737,11 @@ public:
     void SetSubmitCallback(SubmitFunc&& on_submit) {
         this->on_submit = std::move(on_submit);
     }
+    /// deck: BB_EARLY_SUBMIT: whether segments may go out before the submission ends (the
+    /// submit callback's work, such as sparse binds, must come before all of them).
+    void SetEarlySubmitCheck(std::function<bool()>&& allowed) {
+        early_submit_allowed = std::move(allowed);
+    }
 
     /// Returns the current render state.
     const RenderState& GetRenderState() const {
@@ -970,6 +975,8 @@ public:
     /// Command buffer segments submitted (BB_FRAME_STATS: segments per submission).
     static inline std::atomic<u64> recorded_segments{0};
     static inline std::atomic<u64> recorded_submissions{0};
+    /// deck: BB_EARLY_SUBMIT: parts of submissions sent before their submission ended.
+    static inline std::atomic<u64> early_submissions{0};
 
     /// Returns the current command buffer tick.
     [[nodiscard]] u64 CurrentTick() const noexcept {
@@ -1157,6 +1164,13 @@ private:
     std::vector<std::unique_ptr<SubmissionBatch>> all_batches;
     std::vector<SubmissionBatch*> free_batches; ///< guarded by recorder_mutex
     bool async_submit = false; ///< BB_ASYNC_SUBMIT (default on)
+    /// deck: BB_EARLY_SUBMIT=N (0: off). Every N finished segments go to the queue without
+    /// waiting for the rest of the submission, so the GPU starts on them while the rest is
+    /// recorded. No tick is signalled until the whole submission goes out.
+    u32 early_submit_every = 0;
+    u32 early_from = 0; ///< the current batch's first segment not yet submitted early
+    std::function<bool()> early_submit_allowed;
+    void SubmitEarly();
     std::atomic<u64> submitted_tick{0}; ///< the last tick handed to the queue (WaitSubmitted)
     u32 current_segment = 0;
     std::atomic<u32> active_worker{0}; ///< the worker of current_segment (it spins for work)

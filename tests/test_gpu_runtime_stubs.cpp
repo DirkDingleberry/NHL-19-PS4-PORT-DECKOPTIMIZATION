@@ -41,7 +41,6 @@ void runtime_memory_set_note_write_hook(void (*)(uintptr_t, uint64_t)) {}
 void runtime_memory_set_cpu_write_hook(void (*)(uintptr_t, uint64_t)) {}
 void runtime_memory_set_host_copy_hook(void (*)(uintptr_t, uint64_t), const uint32_t*) {}
 int runtime_memory_host_copy_enabled(void) { return 0; }
-int runtime_guest_copy_range(uintptr_t*, uintptr_t*) { return 0; }
 void runtime_memory_set_write_watch(uintptr_t, uint64_t, int) { std::abort(); }
 void runtime_memory_set_guest_chunk_allocator(int (*)(uint64_t, uint64_t)) {}
 void runtime_memory_set_guest_chunk_whole(int) {}
@@ -52,5 +51,9 @@ int runtime_wait_trace_selected() { return 0; }
 void runtime_trace_stamp(char* out, size_t size) { std::snprintf(out, size, "[test] "); }
 void runtime_sleep_stats(uint64_t* calls, uint64_t* ns) { *calls = 0; *ns = 0; }
 uint64_t runtime_heap_growths() { return 0; }
+// deck: runtime functions libbbgpu gained since these stubs were written.
+int runtime_fp_deterministic(void) { return 0; }
+void runtime_pad_player_name(int, char* out, size_t size) { if (size) out[0] = 0; }
+void runtime_memory_set_copy_beside_gpu_hook(int (*)(uintptr_t, const void*, int, uint64_t, int)) {}
 }
 

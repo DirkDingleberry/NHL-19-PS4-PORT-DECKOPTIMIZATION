@@ -52,6 +52,8 @@ user-test/
 user.broken/
 # Other game dumps kept here for analysis (e.g. NHL 19 EU, CUSA11116); never committed
 /CUSA*/
+# deck: shader dumps copied from the Steam Deck (BB_DUMP_SHADERS, docs/deck/08); never committed
+/shader-dumps/
 # Test output kept in the repo folder: frame captures, test logs, patches.json switched off
 /captures/
 /*.log

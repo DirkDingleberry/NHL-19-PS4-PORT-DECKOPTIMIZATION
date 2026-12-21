@@ -27,6 +27,12 @@ struct Pools {
     }
 };
 
+/// deck: BB_FUSE_MAD=1: the GCN multiply-adds that round between the multiply and the add
+/// (v_mad_f32, v_mac_f32, v_madmk_f32) become one fused multiply-add. RDNA2 (the Steam Deck)
+/// has no unfused one, so the exact translation takes two instructions. Part of the shader
+/// cache version (vk_pipeline_serialization.cpp).
+[[nodiscard]] bool FuseMadEnabled();
+
 [[nodiscard]] IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools,
                                            Info& info, RuntimeInfo& runtime_info,
                                            const Profile& profile);

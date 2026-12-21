@@ -29,12 +29,12 @@ BB_GAME_DIR=/path/to/CUSA11126 bash run.sh # run from source; update 1.60 must b
 - A full build took 2m34s on the owner's 16-thread PC (v0.4.2). The log is `out/gpu-build.log`.
 - Baseline at v0.4.2 in WSL: `--test` passes. Of the Python tests one fails once the port is built
   (`test_failed_native_initializer_does_not_enter_game`: outdated, `src/probe.c` accepts 1 on purpose);
-  unbuilt, it is skipped. Of the 13 GPU tests, 6 pass
-  (copy-bounds, motion-history, ui-composition, write-window-merge, page-watch-perms, and this
-  fork's readback-guard). These already fail upstream: settings and upscaler-support (assertions); motion-shader, label-guard,
-  scene-resolution, taa-shader and camera-motion (`tests/test_gpu_runtime_stubs.cpp` defines
-  `runtime_guest_copy_range` twice and lacks three newer runtime functions). `--gpu-tests` without
-  names stops at those, so name the tests to run.
+  unbuilt, it is skipped. Of the 14 GPU tests in `build.sh`, 12 pass. Settings and
+  upscaler-support fail on assertions, as upstream. Five tests (motion-shader, label-guard,
+  scene-resolution, taa-shader, camera-motion) could not link upstream; this fork fixed their
+  shared stubs (`tests/test_gpu_runtime_stubs.cpp`). loop-guard-test (not in the list) still
+  defines stub functions of its own and does not link. `--gpu-tests` without names stops at the
+  first failure, so name the tests to run.
 - The package list is in `.github/workflows/linux.yml` (Arch Linux). That workflow also builds the
   AppImage on demand. `scripts/package-linux.sh` reports the newest glibc symbol the build needs:
   it must not be newer than the Deck's glibc (`ldd --version` there). Built on Arch, the game and
@@ -61,6 +61,11 @@ data the GPU has already finished, queueing for the GPU command thread; `mprotec
 the stutters. Done since (`docs/deck/04`-`07`): protection changes by cause; GPU time per pass
 (`BB_GPU_PROFILE=1`; the 4x MSAA scene is over half, 2x saved only 0.6 ms); `BB_HOT_PAGES=2`, now the
 NHL 19 default on Linux, cut protection work by two thirds and typical frames by 3-4 ms.
+Then the GPU (`docs/deck/08`-`10`): a GPU clock fixed by hand was much faster than the automatic
+one, which runs low while the GPU sits idle between submissions. `BB_EARLY_SUBMIT=2`, now the
+NHL 19 default on Linux, sends finished parts of a submission early: typical frames reach the
+60 Hz cap on the automatic clock. `BB_FUSE_MAD=1` (fused shader multiply-adds) gave no measurable
+gain and stays off. The heaviest scenes (4,000+ draws, cinematic shots) are still ~50 ms.
 
 Guest pages the GPU has cached are write-protected, and pages it has written are read-protected, so
 the game's next access faults and the port can synchronize.

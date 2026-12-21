@@ -160,6 +160,17 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
         if (async_submit) {
             std::printf("GPU: submissions go out from the recording threads (BB_ASYNC_SUBMIT)\n");
         }
+        // deck: BB_EARLY_SUBMIT=N: the GPU sat idle 3-4 ms a frame on the Steam Deck waiting
+        // for whole submissions to be recorded (docs/deck/09). Needs BB_ASYNC_SUBMIT and the
+        // segments of two or more recording threads.
+        const char* early = std::getenv("BB_EARLY_SUBMIT");
+        const int every = early ? std::atoi(early) : 0;
+        if (async_submit && workers.size() >= 2 && every > 0) {
+            early_submit_every = u32(std::min(every, int(MaxSegments)));
+            std::printf("GPU: every %u recorded segments go to the GPU before their submission "
+                        "ends (BB_EARLY_SUBMIT)\n",
+                        early_submit_every);
+        }
     }
     AllocateWorkerCommandBuffers();
     priority_pending_ops_thread =
@@ -509,9 +520,28 @@ void Scheduler::MaybeSplit() {
     } else {
         CarrySuspend(false);
     }
+    // deck: BB_EARLY_SUBMIT: this segment ends a run of N, so the run goes out now.
+    const bool early = early_submit_every != 0 && async_submit && early_from <= current_segment &&
+                       current_segment + 1 - early_from >= early_submit_every &&
+                       (!early_submit_allowed || early_submit_allowed());
+    GpuProfiler* early_profiler = nullptr;
+    u64 early_resume = 0;
+    if (early) {
+        if (auto* profiler = GpuProfiler::Get(); profiler && profiler->Records(this)) {
+            // The pass cut here goes on in the next segment under its own label.
+            early_profiler = profiler;
+            early_resume = profiler->Current();
+            profiler->Mark(0x5B318ull, [] {
+                return std::string{"(between early submissions: GPU idle)"};
+            });
+        }
+    }
     if (async_submit) {
         // Its recording thread ends the segment's command buffer (the pool is that thread's).
         Record([](vk::CommandBuffer cmdbuf) { Check(cmdbuf.end()); });
+    }
+    if (early) {
+        SubmitEarly();
     }
     HandOver();
     ++current_segment;
@@ -523,6 +553,45 @@ void Scheduler::MaybeSplit() {
     // draw and dispatch records itself.
     dynamic_state.Invalidate();
     CarryResume(false);
+    if (early_profiler && early_resume != 0) {
+        early_profiler->Resume(early_resume);
+    }
+}
+
+void Scheduler::SubmitEarly() {
+    // deck: BB_EARLY_SUBMIT. The segments from early_from to this one, without semaphores: the
+    // whole submission's waits and signal stay with its last part (SubmitAsync). Queue order
+    // puts these before it, so its tick still covers them.
+    const u32 from = early_from;
+    const u32 to = current_segment;
+    early_from = current_segment + 1;
+    // Guest memory copies into staging these segments read: on the copy threads by then.
+    BbCopy::FlushBatch();
+    RecordOrdered([this, submitted = batch, from, to] {
+        BbCopy::WaitAsync();
+        std::array<vk::CommandBuffer, MaxSegments> cmdbufs;
+        u32 num_cmdbufs = 0;
+        for (u32 i = from; i <= to; ++i) {
+            if (submitted->segments[i]) {
+                cmdbufs[num_cmdbufs++] = submitted->segments[i];
+            }
+        }
+        if (num_cmdbufs == 0) {
+            return;
+        }
+        recorded_segments.fetch_add(num_cmdbufs, std::memory_order_relaxed);
+        early_submissions.fetch_add(1, std::memory_order_relaxed);
+        const vk::SubmitInfo submit_info = {
+            .commandBufferCount = num_cmdbufs,
+            .pCommandBuffers = cmdbufs.data(),
+        };
+        std::scoped_lock lk{submit_mutex};
+        const auto result = instance.GetGraphicsQueue().submit(submit_info, nullptr);
+        if (result == vk::Result::eErrorDeviceLost) {
+            Breadcrumbs::ReportDeviceLost("early submit");
+        }
+        ASSERT_MSG(result != vk::Result::eErrorDeviceLost, "Device lost during early submit");
+    });
 }
 
 void Scheduler::HandOver() {
@@ -895,6 +964,10 @@ void Scheduler::AllocateWorkerCommandBuffers() {
         batch->segments[0] = current_cmdbuf;
     }
     current_segment = 0;
+    // deck: BB_EARLY_SUBMIT: nothing of the new batch has gone out. Left at the old batch's
+    // value, the next submission skipped its first segments (never executed: the game froze
+    // at launch on the Deck) and the count in MaybeSplit wrapped around.
+    early_from = 0;
     segment_bytes = 0;
     active_worker.store(0, std::memory_order_relaxed);
 
@@ -1039,11 +1112,13 @@ void Scheduler::SubmitAsync(SubmitInfo& info) {
     info.AddSignal(work_semaphore.Handle(), signal_value);
     // Goes out once the commands handed over before it are recorded (an ordered task: in order
     // with the other submissions and after the copies and signals queued before it).
-    RecordOrdered([this, submitted = batch, info = std::move(info), signal_value]() mutable {
+    // deck: BB_EARLY_SUBMIT: segments before `first` went out already (SubmitEarly).
+    RecordOrdered([this, submitted = batch, first = early_from, info = std::move(info),
+                   signal_value]() mutable {
         BbCopy::WaitAsync();
         std::array<vk::CommandBuffer, MaxSegments> cmdbufs;
         u32 num_cmdbufs = 0;
-        for (u32 i = 0; i < MaxSegments; ++i) {
+        for (u32 i = first; i < MaxSegments; ++i) {
             if (submitted->segments[i]) {
                 cmdbufs[num_cmdbufs++] = submitted->segments[i];
             }

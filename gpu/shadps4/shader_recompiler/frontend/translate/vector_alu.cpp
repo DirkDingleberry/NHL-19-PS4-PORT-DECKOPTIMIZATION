@@ -1,11 +1,31 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include "shader_recompiler/frontend/opcodes.h"
 #include "shader_recompiler/frontend/translate/translate.h"
 #include "shader_recompiler/ir/attribute.h"
 #include "shader_recompiler/profile.h"
+#include "shader_recompiler/recompiler.h"
+
+namespace Shader {
+
+bool FuseMadEnabled() {
+    // deck: BB_FUSE_MAD (recompiler.h).
+    static const bool on = [] {
+        const char* env = std::getenv("BB_FUSE_MAD");
+        const bool enabled = env && env[0] == '1';
+        if (enabled) {
+            std::printf("GPU: shader multiply-adds fused (BB_FUSE_MAD=1)\n");
+        }
+        return enabled;
+    }();
+    return on;
+}
+
+} // namespace Shader
 
 namespace Shader::Gcn {
 
@@ -734,6 +754,10 @@ void Translator::V_MAC_F32(const GcnInst& inst) {
     const auto src0 = GetSrc<IR::F32>(inst.src[0]);
     const auto src1 = GetSrc<IR::F32>(inst.src[1]);
     const auto dst0 = GetSrc<IR::F32>(inst.dst[0]);
+    if (FuseMadEnabled()) { // deck
+        SetDst(inst.dst[0], ir.FPFma(src0, src1, dst0));
+        return;
+    }
     SetDst(inst.dst[0], ir.FPAdd(ir.FPMul(src0, src1), dst0));
 }
 
@@ -741,6 +765,10 @@ void Translator::V_MADMK_F32(const GcnInst& inst) {
     const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};
     const IR::F32 src1{GetSrc<IR::F32>(inst.src[1])};
     const IR::F32 k{GetSrc<IR::F32>(inst.src[2])};
+    if (FuseMadEnabled()) { // deck
+        SetDst(inst.dst[0], ir.FPFma(src0, k, src1));
+        return;
+    }
     SetDst(inst.dst[0], ir.FPAdd(ir.FPMul(src0, k), src1));
 }
 
@@ -1382,6 +1410,10 @@ void Translator::V_MAD_F32(const GcnInst& inst) {
     const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};
     const IR::F32 src1{GetSrc<IR::F32>(inst.src[1])};
     const IR::F32 src2{GetSrc<IR::F32>(inst.src[2])};
+    if (FuseMadEnabled()) { // deck
+        SetDst(inst.dst[0], ir.FPFma(src0, src1, src2));
+        return;
+    }
     SetDst(inst.dst[0], ir.FPAdd(ir.FPMul(src0, src1), src2));
 }
 

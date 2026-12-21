@@ -96,7 +96,7 @@ cp out/gpu/nhl-launcher out/nhl-launcher
 if [[ ${1:-} == --gpu-tests ]]; then
     gpu_tests=(copy-bounds motion-history motion-shader ui-composition label-guard
                write-window-merge page-watch-perms readback-guard settings scene-resolution taa-shader
-               camera-motion upscaler-support)
+               camera-motion upscaler-support fuse-mad)
     if (( $# > 1 )); then gpu_tests=("${@:2}"); fi
     gpu_targets=("${gpu_tests[@]/%/-test}")
     ninja -C out/gpu "${gpu_targets[@]}"

@@ -166,6 +166,12 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         runtime.FlushBarriers();
         buffer_cache.SubmitPendingArenaBinds(info);
     });
+    // deck: BB_EARLY_SUBMIT: commands recorded after a sparse bind was queued must not run
+    // before it, and the bind goes out with the whole submission. Guest-in-place memory moves
+    // blocks with binds all the time: no early parts there.
+    scheduler.SetEarlySubmitCheck([this] {
+        return !VideoCore::GuestInPlace() && !buffer_cache.HasPendingBinds();
+    });
 }
 
 Rasterizer::~Rasterizer() = default;

@@ -225,6 +225,10 @@ public:
         u64 gpu_write_ranges = 0, residency_chunks = 0;
     };
     GrowthCounters CountGrowth();
+    /// deck: sparse binds that go out with the next submission (BB_EARLY_SUBMIT waits for them).
+    [[nodiscard]] bool HasPendingBinds() const noexcept {
+        return !pending_binds.empty();
+    }
     /// Whether any part of the range is.
     [[nodiscard]] bool IsAnyInPlace(VAddr addr, u64 size) const {
         return GuestInPlace() && size != 0 &&

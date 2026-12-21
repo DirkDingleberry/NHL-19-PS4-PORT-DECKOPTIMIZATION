@@ -7,6 +7,7 @@
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/info.h"
+#include "shader_recompiler/recompiler.h"
 #include "video_core/cache_storage.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -18,12 +19,14 @@ static constexpr u32 ShaderBinaryVersion = 12u; // ufc3: loop guard, PORTHEON 44
 static constexpr u32 ShaderMetaVersion = 11u; // ufc3: UFC-89 SwVertexRuntimeInfo::is_indirect, HwFragmentRuntimeInfo::depth_before_shader (10: HwFragmentRuntimeInfo::alpha_to_mask; 9: RuntimeInfo::Properties bit-packed with dx10_clamp, #5257)
 static constexpr u32 PipelineKeyVersion = 7u; // ufc3: alpha_to_coverage bit (6: sacredfire GS permutations re-indexed)
 // Intel profile bits occupy 16..20; UFC-89's shader-changing backports 21..23; bit 31 remains
-// owned by UFC-68's loop guard.
+// owned by UFC-68's loop guard. deck: bit 24 is BB_FUSE_MAD (fused multiply-adds), so shaders
+// cached with the other setting are translated again.
 // Variant zero keeps NVIDIA/AMD's existing version and cached binaries unchanged.
 static u32 shader_binary_variant = 0;
 static u32 shader_backport_bits = 0;
 static u32 ShaderBinaryVersionInUse() {
     return ShaderBinaryVersion | (shader_binary_variant << 16) | (shader_backport_bits << 21) |
+           (Shader::FuseMadEnabled() ? 0x01000000u : 0u) |
            (Shader::Backend::SPIRV::LoopGuardEnabled() ? 0u : 0x80000000u);
 }
 } // namespace Serialization
