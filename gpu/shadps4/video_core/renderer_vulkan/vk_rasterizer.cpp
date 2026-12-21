@@ -1673,6 +1673,15 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         static const char* scene_debug = std::getenv("BB_SCENE_DEBUG");
         scene_debug_frame = scene_debug && std::remove(scene_debug) == 0;
         scene_targets->debug = scene_debug_frame;
+    } else if (GpuProfiler::Get()) {
+        // deck: camera motion is off by default since the Bloodborne profile went, and without it
+        // BB_GPU_PROFILE never closed a frame (nothing printed). Its frames end at each flip
+        // instead: NHL 19 may not draw its last pass into a display buffer (as UFC 3 did not).
+        static u64 seen_flips = 0;
+        if (const u64 flips = FrameCapture::Flips(); flips != seen_flips) {
+            seen_flips = flips;
+            NoteFrameStart();
+        }
     }
     bind_prepared = used_prepared;
     motion_draw = pipeline->GetGraphicsKey().motion_vectors;
@@ -5164,8 +5173,16 @@ void Rasterizer::MarkPass(const GraphicsPipeline* pipeline, const RenderState& s
     }
     const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
     const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    // deck: MSAA samples in the key and label (NHL 19's scene is 4x).
+    // The host count, after BB_MSAA_SAMPLES.
+    const u32 guest_samples =
+        state.num_color_attachments > 0 && cb_descs[0].first
+            ? texture_cache.GetImage(cb_descs[0].first).info.num_samples
+        : db_desc.first ? texture_cache.GetImage(db_desc.first).info.num_samples
+                        : 1;
+    const u32 samples = LiverpoolToVK::HostSamples(guest_samples);
     std::array<u64, AmdGpu::NUM_COLOR_BUFFERS + 6> parts{};
-    parts[0] = state.width | u64(state.height) << 32;
+    parts[0] = state.width | u64(state.height) << 32 | u64(samples) << 56;
     parts[1] = vs.pgm_hash;
     parts[2] = ps ? ps->pgm_hash : 0;
     parts[3] = db_desc.first ? u64(texture_cache.GetImage(db_desc.first).info.pixel_format) : 0;
@@ -5183,8 +5200,8 @@ void Rasterizer::MarkPass(const GraphicsPipeline* pipeline, const RenderState& s
                            : std::string{"-"};
             targets += ' ';
         }
-        return fmt::format("pass {}x{} [{}] depth {} vs {:016x} ps {:016x}", state.width,
-                           state.height, targets,
+        return fmt::format("pass {}x{} x{} [{}] depth {} vs {:016x} ps {:016x}", state.width,
+                           state.height, samples, targets,
                            db_desc.first ? vk::to_string(
                                                texture_cache.GetImage(db_desc.first).info.pixel_format)
                                          : std::string{"-"},

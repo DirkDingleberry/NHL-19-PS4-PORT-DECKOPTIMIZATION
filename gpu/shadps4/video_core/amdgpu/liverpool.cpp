@@ -143,7 +143,11 @@ void Liverpool::ProcessCommands() {
         // scheduler's chunks (null chunk crashes in HandOver/SmallGuestCopy, lost chunks, hangs).
         if (rasterizer) {
             BB_ASECTION(ACmdDrain);
+            const auto drain_start = std::chrono::steady_clock::now();
             rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCommands);
+            command_drain_ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       std::chrono::steady_clock::now() - drain_start)
+                                       .count());
         }
         Common::UniqueFunction<void> callback{};
         {

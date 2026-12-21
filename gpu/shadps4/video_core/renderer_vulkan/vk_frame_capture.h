@@ -45,6 +45,11 @@ public:
     static void Buffer(u64 stage_hash, u32 slot, VAddr address, const void* data, u64 size);
     static void Note(const char* text);
 
+    /// deck: flips so far (BB_GPU_PROFILE frame boundary when camera motion is off).
+    static u64 Flips() noexcept {
+        return flips.load(std::memory_order_acquire);
+    }
+
 private:
     enum : u32 { Idle, Armed, Recording };
     static inline std::atomic<u32> state{Idle};

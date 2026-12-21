@@ -4,7 +4,9 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 
 #include "bbport_toggles.h"
@@ -19,6 +21,7 @@
 #endif
 #include "common/debug.h"
 #include "common/types.h"
+#include "video_core/buffer_cache/readback_guard.h"
 #include "video_core/buffer_cache/region_definitions.h"
 #include "video_core/page_manager.h"
 
@@ -93,6 +96,9 @@ public:
         }
 
         RegionBits& bits = GetRegionBits<type>();
+        if constexpr (type == Type::GPU) {
+            readback_guard.Changed(start_page, end_page); // deck (BB_READBACK_DIRECT)
+        }
         if constexpr (type == Type::CPU && enable) {
             CountWriteFaults(start_page, end_page);
             last_cpu_write_frame = BbStats::frame_number.load(std::memory_order_relaxed);
@@ -102,6 +108,9 @@ public:
             bits.SetRange(start_page, end_page);
         } else {
             bits.UnsetRange(start_page, end_page);
+        }
+        if constexpr (type == Type::GPU && enable) {
+            DropHotPages(start_page, end_page); // deck (BB_HOT_PAGES=2)
         }
         if constexpr (type == Type::CPU) {
             UpdateProtection<!enable, false>();
@@ -158,6 +167,9 @@ public:
         RegionBits mask(bits, start_page, end_page);
 
         if constexpr (clear) {
+            if constexpr (type == Type::GPU) {
+                readback_guard.Changed(start_page, end_page); // deck (BB_READBACK_DIRECT)
+            }
             bits.UnsetRange(start_page, end_page);
             if constexpr (type == Type::CPU) {
                 KeepHotPagesModified(start_page, end_page);
@@ -219,6 +231,7 @@ public:
     }
 
     LockType lock;
+    ReadbackGuard readback_guard; ///< deck (BB_READBACK_DIRECT), under lock
 
 private:
     /**
@@ -233,6 +246,29 @@ private:
     template <bool track, bool is_read>
     void UpdateProtection() {
         RENDERER_TRACE;
+        // deck: counted by cause (BbStats::ReportProtect).
+        const BbStats::ProtectCauseScope cause{
+            is_read ? (track ? BbStats::CauseGpuWriteHide : BbStats::CauseGpuDataOpen)
+                    : (track ? BbStats::CauseUploadReprotect : BbStats::CauseCpuWriteOpen)};
+        if constexpr (!is_read) {
+            // deck (BB_HOT_PAGES=2): hot pages stay writable while their CPU bit is clear, so
+            // the pages to open and to protect are worked out apart.
+            if (num_hot != 0 && HotFramesEnabled()) {
+                const RegionBits target = cpu | (hot & ~gpu);
+                RegionBits open = target & ~writeable;
+                RegionBits close = writeable & ~target;
+                writeable = target;
+                if (open.Any()) {
+                    const BbStats::ProtectCauseScope open_cause{BbStats::CauseCpuWriteOpen};
+                    tracker->UpdatePageWatchersForRegion<false, false>(cpu_addr, open);
+                }
+                if (close.Any()) {
+                    const BbStats::ProtectCauseScope close_cause{BbStats::CauseUploadReprotect};
+                    tracker->UpdatePageWatchersForRegion<true, false>(cpu_addr, close);
+                }
+                return;
+            }
+        }
         RegionBits mask = is_read ? (~gpu ^ readable) : (cpu ^ writeable);
         if (mask.None()) {
             return;
@@ -252,12 +288,107 @@ private:
     // Opt-in (BB_HOT_PAGES=1): in Hunter's Nightmare the set grew to ~14k pages (56 MB), each
     // re-uploaded on every binding, which cost far more than the faults (33 FPS) and preceded
     // a GPU ring timeout.
-    static bool HotPagesEnabled() {
-        static const bool enabled = [] {
+    static char HotMode() {
+        static const char mode = [] {
             const char* env = std::getenv("BB_HOT_PAGES");
-            return env && env[0] == '1';
+            if (env && env[0] == '2') {
+                std::printf("GPU: pages rewritten every frame stay writable, uploaded once a frame "
+                            "(BB_HOT_PAGES=2)\n");
+            }
+            return env && (env[0] == '1' || env[0] == '2') ? env[0] : '0';
         }();
-        return enabled && !BbToggle::Disabled(BbToggle::HotPages);
+        return BbToggle::Disabled(BbToggle::HotPages) ? '0' : mode;
+    }
+    static bool HotPagesEnabled() {
+        return HotMode() == '1';
+    }
+
+public:
+    // deck: BB_HOT_PAGES=2, hot pages paced by frames (docs/deck/07-hot-pages.md). NHL 19
+    // rewrites ~1,100 buffer pages about every other frame: each time a write fault on a game
+    // thread, an mprotect there to open the page and one on the GPU side to protect it again
+    // after the upload (04-protection-changes.md). Here a page that faults RewriteFaults times
+    // within RewriteWindowFrames stays writable; once per shown frame (BbStats::frame_number)
+    // its CPU bit is set again, so the next binding uploads it, at most once a frame. It stops
+    // being hot when the GPU writes it (its writes must stay protected), and every HotPeriod.
+    static bool HotFramesEnabled() {
+        return HotMode() == '2';
+    }
+    /// Lock-free: whether the hot pages are due to be marked CPU-modified for `frame`.
+    [[nodiscard]] bool HotRefreshDue(u32 frame) const noexcept {
+        return has_hot.load(std::memory_order_relaxed) &&
+               hot_frame.load(std::memory_order_relaxed) != frame;
+    }
+    /// Under the lock: marks the hot pages CPU-modified for `frame` (they are writable already),
+    /// or drops them all when the hot set is HotPeriod old.
+    void RefreshHot(u32 frame) {
+        if (num_hot == 0 || hot_frame.load(std::memory_order_relaxed) == frame) {
+            return;
+        }
+        hot_frame.store(frame, std::memory_order_relaxed);
+        if (std::chrono::steady_clock::now() - hot_since > HotPeriod) {
+            BbStats::hot_pages.fetch_sub(num_hot, std::memory_order_relaxed);
+            hot.Clear();
+            num_hot = 0;
+            has_hot.store(false, std::memory_order_relaxed);
+            write_faults.fill(0);
+            UpdateProtection<true, false>(); // protect them again; they are learnt anew
+            return;
+        }
+        cpu |= hot & ~gpu;
+    }
+
+private:
+    // The fault count that makes a page hot, and the frames it must happen within: NHL 19's
+    // pages fault ~26 times a second; data the game writes now and then does not qualify.
+    static constexpr u8 RewriteFaults = 8;
+    static constexpr u32 RewriteWindowFrames = 60;
+    // At most 16 MiB hot in all, a bound on the uploads (Bloodborne's hot set reached 56 MiB).
+    static constexpr s64 MaxHotPages = 4096;
+
+    void NoteRewrite(size_t page) {
+        const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
+        if (frame - rewrite_window_start >= RewriteWindowFrames) {
+            write_faults.fill(0);
+            rewrite_window_start = frame;
+        }
+        if (write_faults[page] < 255) {
+            ++write_faults[page];
+        }
+        if (write_faults[page] < RewriteFaults || hot.Get(page) || gpu.Get(page) ||
+            BbStats::hot_pages.load(std::memory_order_relaxed) >= MaxHotPages) {
+            return;
+        }
+        if (num_hot == 0) {
+            hot_since = std::chrono::steady_clock::now();
+            hot_frame.store(frame, std::memory_order_relaxed); // its CPU bit is being set now
+        }
+        hot.Set(page);
+        ++num_hot;
+        has_hot.store(true, std::memory_order_relaxed);
+        BbStats::hot_pages.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    /// GPU writes to [start_page, end_page): its hot pages stop being hot and are protected.
+    void DropHotPages(size_t start_page, size_t end_page) {
+        if (num_hot == 0) {
+            return;
+        }
+        const RegionBits dropped(hot, start_page, end_page);
+        u32 count = 0;
+        for (const auto& [start, end] : dropped) {
+            hot.UnsetRange(start, end);
+            count += u32(end - start);
+        }
+        if (count == 0) {
+            return;
+        }
+        num_hot -= count;
+        BbStats::hot_pages.fetch_sub(count, std::memory_order_relaxed);
+        if (num_hot == 0) {
+            has_hot.store(false, std::memory_order_relaxed);
+        }
+        UpdateProtection<true, false>();
     }
     // A short period re-protects thousands of pages at once and each faults again before it is
     // hot, a fault storm (a 2 s period gave ~20k faults/s and frame spikes).
@@ -265,13 +396,17 @@ private:
     static constexpr auto HotPeriod = std::chrono::seconds(20);
 
     void CountWriteFaults(size_t start_page, size_t end_page) {
-        const bool hot_enabled = HotPagesEnabled();
+        const char mode = HotMode();
         for (size_t page = start_page; page < end_page; ++page) {
             if (writeable.Get(page)) {
                 continue; // not protected: no fault
             }
             BbStats::tracker_faults.fetch_add(1, std::memory_order_relaxed);
-            if (!hot_enabled) {
+            if (mode == '2') {
+                NoteRewrite(page); // deck
+                continue;
+            }
+            if (mode != '1') {
                 continue;
             }
             if (write_faults[page] < HotFaults) {
@@ -290,7 +425,7 @@ private:
     }
 
     void KeepHotPagesModified(size_t start_page, size_t end_page) {
-        if (num_hot == 0) {
+        if (num_hot == 0 || HotFramesEnabled()) { // deck: mode 2 keeps them its own way
             return;
         }
         if (!HotPagesEnabled() ||
@@ -309,6 +444,9 @@ private:
     RegionBits hot{};
     u32 num_hot = 0;
     std::chrono::steady_clock::time_point hot_since{};
+    u32 rewrite_window_start = 0;           ///< deck (BB_HOT_PAGES=2)
+    std::atomic<bool> has_hot{false};       ///< deck: num_hot != 0, read without the lock
+    std::atomic<u32> hot_frame{0};          ///< deck: the frame hot pages were last marked for
 
     PageManager* tracker;
     VAddr cpu_addr = 0;

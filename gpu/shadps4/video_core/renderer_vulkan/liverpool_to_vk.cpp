@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include "common/assert.h"
 #include "common/number_utils.h"
 #include "video_core/amdgpu/pixel_format.h"
@@ -1227,7 +1228,25 @@ vk::SampleCountFlagBits RawNumSamples(u32 num_samples) {
     }
 }
 
+u32 HostSamples(u32 num_samples) {
+    // deck: NHL 19 draws its scene with 4x MSAA at 1600x900, over half of the Deck GPU's time in
+    // a match (docs/deck/05-gpu-profile.md). The code already ran guest MSAA images with fewer
+    // samples where a GPU lacks a count (below); shaders reading samples wrap the index
+    // (EmitImageRead), and copies between MSAA images work per sample.
+    static const u32 cap = [] {
+        const char* env = std::getenv("BB_MSAA_SAMPLES");
+        const u32 value = env ? u32(std::strtoul(env, nullptr, 10)) : 0;
+        if (value != 2 && value != 4) {
+            return 0u;
+        }
+        std::printf("GPU: MSAA at most %ux (BB_MSAA_SAMPLES)\n", value);
+        return value;
+    }();
+    return cap && num_samples > cap ? cap : num_samples;
+}
+
 vk::SampleCountFlagBits NumSamples(u32 num_samples, vk::SampleCountFlags supported_flags) {
+    num_samples = HostSamples(num_samples);
     vk::SampleCountFlagBits flags = RawNumSamples(num_samples);
     // Half sample counts until supported, with a minimum of 1.
     while (!(supported_flags & flags) && num_samples > 1) {

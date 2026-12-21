@@ -168,6 +168,12 @@ public:
         }
     }
 
+    /// deck: how long the draw pipe drain before the command now running took (only a command run
+    /// by SendCommand may ask: same thread).
+    [[nodiscard]] u64 CommandDrainNs() const noexcept {
+        return command_drain_ns;
+    }
+
     /// ufc3 (BB_READBACK_INORDER): a readback request, run by the draw recording thread in order
     /// with the draws already handed to it instead of after a drain of the command thread
     /// (~400 drains/s in fights, a quarter of that thread's time). Waits for it.
@@ -353,6 +359,7 @@ private:
     /// bbport: submissions so far (submit_mutex): BB_HONEST_LABELS GPU idle checks none came since.
     u64 submissions_total = 0;
     std::atomic<u32> num_commands{};
+    u64 command_drain_ns = 0; ///< deck: see CommandDrainNs
     std::atomic<bool> submit_done{};
     std::mutex submit_mutex;
     std::condition_variable_any submit_cv;

@@ -257,6 +257,9 @@ putting it in front of the command, for example `BB_FLIP_RATE=-1 bash scripts/ru
 | `BB_READBACKS` / `BB_READBACK_LINEAR` | 2 / 1 | Reads of GPU-written memory. 2 is precise (1 leaves a streak from bearded players' chins to their skates). Without the linear ones, the players and rink render black |
 | `BB_WRITE_WINDOW` | 0 | UFC 3's write windows. On, the players' jerseys shake |
 | `BB_WRITE_STEP` | 1 | A game store beside a few GPU bytes (up to 256 on the page) runs with the page open for one instruction instead of waiting for a readback |
+| `BB_READBACK_DIRECT` | 0 | Linux only, experimental. 1: a game write beside finished GPU data reads that data back on the game's own thread instead of asking the GPU command thread (`docs/deck/03-direct-readback.md`) |
+| `BB_MSAA_SAMPLES` | unset | Experimental. 2: draw MSAA targets with at most 2 samples (NHL 19's 1600x900 scene is 4x, over half of the Deck GPU's time). Edges get rougher (`docs/deck/06-msaa-samples.md`) |
+| `BB_HOT_PAGES` | 0 (NHL 19 on Linux: 2) | 2: buffer pages the game rewrites every frame stay writable and are uploaded at most once a frame, instead of a fault and two `mprotect` calls each time (`docs/deck/07-hot-pages.md`). 1: the older mode, uploaded on every use (slow in Bloodborne) |
 | `BB_COPY_BESIDE_GPU` | 0 | 1: the game's `memcpy`/`memset`/`memmove` onto GPU-written pages that leave the GPU's bytes alone are done without a write fault. Off since it made the team select's jerseys jitter |
 | `BB_HONEST_LABELS` | 1 | The game's GPU fences are written once the GPU has run the work before them, not when it is recorded (without it the game rewrites data the GPU has yet to draw: jittering jerseys) |
 | `BB_WRITE_STEP_SITES` | `2996436,…,299646e` | Game instructions (offsets, hex) whose stores beside GPU bytes are stepped on any page, not only pages with up to 256 GPU bytes: the per-frame record loop at `0x29962f0` |

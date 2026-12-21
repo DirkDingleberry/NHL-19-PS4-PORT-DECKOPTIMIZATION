@@ -83,6 +83,10 @@ vk::Format DepthFormat(AmdGpu::DepthBuffer::ZFormat z_format,
 
 vk::ClearValue ColorBufferClearValue(const AmdGpu::ColorBuffer& color_buffer);
 
+/// deck: BB_MSAA_SAMPLES=2 (or 4): the most samples a host image or pipeline gets. A guest MSAA
+/// image keeps its guest sample count in ImageInfo; only the Vulkan objects shrink.
+u32 HostSamples(u32 num_samples);
+
 vk::SampleCountFlagBits NumSamples(u32 num_samples, vk::SampleCountFlags supported_flags);
 
 static inline bool IsFormatDepthCompatible(vk::Format fmt) {

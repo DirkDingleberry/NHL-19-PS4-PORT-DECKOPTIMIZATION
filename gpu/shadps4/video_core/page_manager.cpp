@@ -2179,6 +2179,9 @@ void PageManager::WatchReadback(VAddr addr, u64 size, s32 writes, s32 reads) con
 
 template <bool track>
 void PageManager::UpdatePageWatchers(VAddr addr, u64 size) const {
+    // deck: the texture cache's entry (BbStats::ReportProtect).
+    const BbStats::ProtectCauseScope cause{track ? BbStats::CauseTextureWatch
+                                                 : BbStats::CauseTextureUnwatch};
     impl->UpdatePageWatchers<track, false>(addr, size);
 }
 

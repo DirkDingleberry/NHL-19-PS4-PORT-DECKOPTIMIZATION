@@ -34,6 +34,9 @@
 #include "video_core/write_window_merge.h"
 
 #include <mutex>
+#ifdef __linux__
+#include <sys/resource.h> // deck: getrusage (direct readback timers)
+#endif
 #include <pthread.h>
 #include <x86intrin.h>
 #include <vk_mem_alloc.h>
@@ -146,13 +149,16 @@ ReadbackLog* Readbacks() {
             return nullptr;
         }
         std::fprintf(readbacks->file, "t_s,requester,address,window_kb,downloaded_kb,copies,is_write,"
-                                      "wait_ms,ticks_since_write,write_done,readback_queue\n");
+                                      "wait_ms,ticks_since_write,write_done,readback_queue,"
+                                      "queue_ms,drain_ms,direct,mutex_ms,checks_ms\n");
         return readbacks;
     }();
     return log;
 }
 thread_local const char* readback_requester = "";
 thread_local bool readback_is_write = false;
+/// deck: how long the request now running waited for the GPU command thread, and of it for the drain.
+thread_local double readback_queue_ms = 0, readback_drain_ms = 0;
 
 /// bbport: copies finished GPU data out of an arena on the readback queue (Instance), waiting
 /// only for those writes (the timeline semaphore at their tick), not for the queued frames.
@@ -272,6 +278,10 @@ private:
     u64 capacity = 0;
 };
 std::mutex fast_readback_mutex;
+FastReadback& GetFastReadback(const Vulkan::Instance& instance) {
+    static FastReadback readback{instance};
+    return readback;
+}
 
 // bbport: BB_GPU_WRITE_TWINS=1 — a guest write into a page that holds bytes the GPU is still
 // writing (counters, small compute outputs rewritten every frame) does not wait for the GPU: the
@@ -430,6 +440,101 @@ bool ReadbackPrewaitEnabled() {
     return on;
 }
 std::atomic<u64> prewaits{0}, prewait_flushes{0}, prewait_ns{0};
+
+// deck (BB_READBACK_DIRECT=1, default off, Linux only): a write fault on a page whose GPU writes are
+// finished reads the page back on the faulting thread. The request to the GPU command thread waits
+// for that thread and for a drain of the draw pipe: on a Steam Deck ~400 of the ~500 ms/s NHL 19
+// spent in readbacks, with the GPU done in 99.98 % of them (docs/deck/02-linux-baseline.md).
+// Anything not plainly safe takes the old path. Unlike there, draws already decoded but not yet
+// recorded do not go first: watch for jittering jerseys (team select) when testing.
+bool ReadbackDirectEnabled() {
+#ifdef __linux__
+    static const bool on = [] {
+        const char* env = std::getenv("BB_READBACK_DIRECT");
+        const bool wanted = env && env[0] == '1';
+        // These keep state of their own about the bytes on a GPU-written page.
+        const bool possible = !TwinsEnabled() && !SkipNoOverlapEnabled() && !GuestInPlace() &&
+                              !PageManager::WriteWindowsEnabled();
+        std::printf("GPU: finished readbacks on the faulting thread %s (BB_READBACK_DIRECT)%s\n",
+                    wanted && possible ? "on" : "off",
+                    wanted && !possible ? ": not with write windows, twins or guest memory in place"
+                                        : "");
+        return wanted && possible;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+/// Whether this thread has stack left for a Vulkan submission: the fault handler runs on the game
+/// thread's own stack, and some of those are 64 KiB.
+bool StackForDirectReadback() {
+#ifdef __linux__
+    constexpr uintptr_t Needed = 48_KB;
+    thread_local const uintptr_t lowest = [] {
+        pthread_attr_t attr;
+        void* base = nullptr;
+        size_t size = 0;
+        if (pthread_getattr_np(pthread_self(), &attr) != 0) {
+            return ~uintptr_t{0};
+        }
+        pthread_attr_getstack(&attr, &base, &size);
+        pthread_attr_destroy(&attr);
+        return reinterpret_cast<uintptr_t>(base);
+    }();
+    const auto here = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+    return here > lowest && here - lowest >= Needed;
+#else
+    return false;
+#endif
+}
+GpuWriteSetup gpu_write_setup;
+/// Submission after which a replaced arena (GetArena) is bound to its memory.
+std::atomic<u64> arena_replaced_tick{0};
+enum DirectRefusal : u32 {
+    RefusedStack,
+    RefusedSetup,
+    RefusedUnknown,
+    RefusedBusy,
+    RefusedCopy,
+    RefusedChanged,
+    NumRefusals
+};
+std::array<std::atomic<u64>, NumRefusals> direct_refusals{};
+std::atomic<u64> direct_readbacks{0}, direct_ns{0};
+// Where a direct readback's time goes, in order (frame stats "Direct readback parts").
+enum DirectPart : u32 {
+    PartMutex,        // waiting for fast_readback_mutex (other threads' readbacks)
+    PartBegin,        // BeginDirectReadback: the region lock
+    PartRunList,      // the run list, under gpu_ranges_mutex (shared)
+    PartGpuCheck,     // write ticks, GPU done, arena
+    PartCopy,         // the copy on the readback queue
+    PartFinishRegion, // FinishDirectReadback: the region lock again
+    PartFinishRanges, // gpu_ranges_mutex (exclusive)
+    PartFinishWrite,  // bytes into guest memory, page opened
+    NumParts
+};
+std::array<std::atomic<u64>, NumParts> direct_part_ns{};
+std::atomic<u64> direct_max_ns{0}, direct_slow{0}, direct_ahead{0}, direct_preempted{0},
+    direct_switched{0};
+std::atomic<u32> direct_waiters{0};
+/// This thread's context switches so far: {involuntary, voluntary}.
+std::pair<u64, u64> ThreadSwitches() {
+#ifdef __linux__
+    if (rusage usage{}; getrusage(RUSAGE_THREAD, &usage) == 0) {
+        return {u64(usage.ru_nivcsw), u64(usage.ru_nvcsw)};
+    }
+#endif
+    return {0, 0};
+}
+// Readbacks by the GPU command thread, where the faulting thread's time goes.
+std::atomic<u64> queued_readbacks{0}, queued_queue_ns{0}, queued_drain_ns{0}, queued_run_ns{0},
+    queued_wake_ns{0};
+u64 ReadbackNowNs() {
+    return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+                   .count());
+}
 
 enum class TwinRun { None, Unchanged, Changed };
 
@@ -1191,6 +1296,10 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
                                  std::memory_order_relaxed);
         }
     }
+    if (is_write && !assume_locks && !Vulkan::DrawPipe::OnStageB() && ReadbackDirectEnabled() &&
+        TryDirectReadback(device_addr, size, requester.data())) {
+        return;
+    }
     // bbport: stage B of the draw pipe runs packets for the command processor (an EOP's image
     // downloads under BB_GUEST_IN_PLACE invalidate here), while the command processor may be
     // draining the pipe: sending the request to it would deadlock, so it runs in place.
@@ -1201,8 +1310,174 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
         liverpool->SendInOrderCommand(flush_request);
     } else {
         WaitWatch::Scope wait{"a readback by the GPU command thread"};
-        liverpool->SendCommand<true>(std::move(flush_request));
+        // deck: timed in parts (frame stats "Readbacks by the GPU command thread").
+        const u64 requested = ReadbackNowNs();
+        u64 ended = 0;
+        liverpool->SendCommand<true>([&] {
+            const u64 started = ReadbackNowNs();
+            const u64 waited = started - requested;
+            const u64 drain = std::min(liverpool->CommandDrainNs(), waited);
+            readback_queue_ms = double(waited - drain) / 1e6;
+            readback_drain_ms = double(drain) / 1e6;
+            flush_request();
+            readback_queue_ms = readback_drain_ms = 0;
+            ended = ReadbackNowNs();
+            queued_queue_ns.fetch_add(waited - drain, std::memory_order_relaxed);
+            queued_drain_ns.fetch_add(drain, std::memory_order_relaxed);
+            queued_run_ns.fetch_add(ended - started, std::memory_order_relaxed);
+        });
+        queued_wake_ns.fetch_add(ReadbackNowNs() - ended, std::memory_order_relaxed);
+        queued_readbacks.fetch_add(1, std::memory_order_relaxed);
     }
+}
+
+namespace {
+/// Downloaded GPU bytes into guest memory. context: the Core::MemoryManager.
+void WriteReadbackRun(void* context, VAddr guest, const u8* src, u64 bytes) {
+    BbFreeCheck::Check(guest, bytes, src, BbFreeCheck::BufferDownload);
+    u32 first = 0;
+    std::memcpy(&first, src, std::min<u64>(bytes, sizeof(first)));
+    BbClobber::NoteWrite(guest, first, u32(std::min<u64>(bytes, 0xffffffffu)),
+                         BbClobber::BufferDownload);
+    static_cast<Core::MemoryManager*>(context)->TryWriteBacking(std::bit_cast<u8*>(guest), src,
+                                                                bytes);
+}
+} // namespace
+
+bool BufferCache::TryDirectReadback(VAddr device_addr, u64 size, const char* requester) {
+    const u64 start_ns = ReadbackNowNs();
+    const VAddr page = Common::AlignDown(device_addr, TRACKER_BYTES_PER_PAGE);
+    const auto refuse = [](DirectRefusal why) {
+        direct_refusals[why].fetch_add(1, std::memory_order_relaxed);
+        return false;
+    };
+    auto& readback = GetFastReadback(instance);
+    if (device_addr + size > page + TRACKER_BYTES_PER_PAGE || !readback.Available() ||
+        BbToggle::Disabled(BbToggle::ReadbackQueue)) {
+        return refuse(RefusedUnknown);
+    }
+    if (!StackForDirectReadback()) {
+        return refuse(RefusedStack);
+    }
+    // Held to the end: the copy's buffer is shared, and a second fault on this page must find the
+    // first one's bytes in place. Nothing below waits for the GPU side's threads but the region
+    // lock, which they never hold while taking this mutex.
+    // deck: each part timed (t[i] = when part i ended); switches = context switches meanwhile.
+    std::array<u64, NumParts> t{};
+    const auto switches_before = ThreadSwitches();
+    const u32 ahead = direct_waiters.fetch_add(1, std::memory_order_relaxed);
+    std::scoped_lock lk{fast_readback_mutex};
+    direct_waiters.fetch_sub(1, std::memory_order_relaxed);
+    t[PartMutex] = ReadbackNowNs();
+    if (!memory_tracker->BeginDirectReadback(page)) {
+        return true; // another thread's readback opened it
+    }
+    t[PartBegin] = ReadbackNowNs();
+    // After Begin (see GpuWriteSetup).
+    if (gpu_write_setup.Any()) {
+        return refuse(RefusedSetup);
+    }
+    using Runs = boost::container::small_vector<std::pair<VAddr, VAddr>, 8>;
+    const auto add_runs = [&](Runs& runs) {
+        gpu_modified_ranges.ForEachInRange(page, TRACKER_BYTES_PER_PAGE,
+                                           [&](VAddr a, VAddr b) { runs.emplace_back(a, b); });
+    };
+    Runs runs;
+    {
+        std::shared_lock rl{gpu_ranges_mutex};
+        add_runs(runs);
+    }
+    t[PartRunList] = ReadbackNowNs();
+    u64 tick = 0;
+    for (const auto& [a, b] : runs) {
+        tick = std::max(tick, WriteTicks().Newest(a, b - a));
+    }
+    if (tick == 0) {
+        return refuse(RefusedUnknown);
+    }
+    if (!scheduler.IsFree(tick)) {
+        return refuse(RefusedBusy);
+    }
+    const Buffer* arena =
+        std::atomic_ref{address_space[page >> ARENA_PAGE_BITS]}.load(std::memory_order_acquire);
+    if (const u64 replaced = arena_replaced_tick.load(std::memory_order_acquire);
+        !arena || (replaced != 0 && !scheduler.IsFree(replaced))) {
+        return refuse(RefusedUnknown);
+    }
+    boost::container::small_vector<vk::BufferCopy, 8> copies;
+    u64 total = 0;
+    for (const auto& [a, b] : runs) {
+        copies.push_back({arena->Offset(a), total, b - a});
+        total += Common::AlignUp(b - a, 64);
+    }
+    const u64 copy_ns = ReadbackNowNs();
+    t[PartGpuCheck] = copy_ns;
+    const u8* data =
+        readback.Copy(arena, copies, total, scheduler.GetWorkSemaphore()->Handle(), tick);
+    if (!data) {
+        return refuse(RefusedCopy);
+    }
+    t[PartCopy] = ReadbackNowNs();
+    const bool done = memory_tracker->FinishDirectReadback(page, [&] {
+        t[PartFinishRegion] = ReadbackNowNs();
+        std::unique_lock rl{gpu_ranges_mutex};
+        t[PartFinishRanges] = ReadbackNowNs();
+        Runs now;
+        add_runs(now);
+        if (now != runs) {
+            return false; // part of it was discarded or taken over by the CPU
+        }
+        for (std::size_t i = 0; i < runs.size(); ++i) {
+            WriteReadbackRun(memory, runs[i].first, data + copies[i].dstOffset, copies[i].size);
+        }
+        gpu_modified_ranges.Subtract(page, TRACKER_BYTES_PER_PAGE);
+        return true;
+    });
+    if (!done) {
+        return refuse(RefusedChanged);
+    }
+    const u64 end_ns = ReadbackNowNs();
+    BbStats::readbacks.fetch_add(1, std::memory_order_relaxed);
+    payload_downloads.fetch_add(1, std::memory_order_relaxed);
+    payload_download_bytes.fetch_add(total, std::memory_order_relaxed);
+    direct_readbacks.fetch_add(1, std::memory_order_relaxed);
+    direct_ns.fetch_add(end_ns - start_ns, std::memory_order_relaxed);
+    t[PartFinishWrite] = end_ns;
+    u64 prev = start_ns;
+    for (u32 i = 0; i < NumParts; ++i) {
+        direct_part_ns[i].fetch_add(t[i] - prev, std::memory_order_relaxed);
+        prev = t[i];
+    }
+    const u64 took = end_ns - start_ns;
+    for (u64 seen = direct_max_ns.load(std::memory_order_relaxed);
+         took > seen &&
+         !direct_max_ns.compare_exchange_weak(seen, took, std::memory_order_relaxed);) {
+    }
+    if (took > 2'000'000) {
+        direct_slow.fetch_add(1, std::memory_order_relaxed);
+    }
+    direct_ahead.fetch_add(ahead, std::memory_order_relaxed);
+    const auto switches_after = ThreadSwitches();
+    if (switches_after.first != switches_before.first) {
+        direct_preempted.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (switches_after.second != switches_before.second) {
+        direct_switched.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (auto* log = Readbacks()) {
+        const auto now = std::chrono::steady_clock::now();
+        std::scoped_lock log_lock{log->mutex};
+        // deck: wait_ms = copy and finish; mutex_ms = fast_readback_mutex wait; checks_ms = region
+        // lock, run list and GPU check before the copy.
+        std::fprintf(log->file,
+                     "%.4f,%s,%#llx,%llu,%llu,%zu,1,%.3f,%lld,1,1,0.000,0.000,1,%.3f,%.3f\n",
+                     std::chrono::duration<double>(now - log->start).count(), requester,
+                     (unsigned long long)page, (unsigned long long)(TRACKER_BYTES_PER_PAGE >> 10),
+                     (unsigned long long)(total >> 10), copies.size(),
+                     double(end_ns - copy_ns) / 1e6, (long long)(scheduler.CurrentTick() - tick),
+                     double(t[PartMutex] - start_ns) / 1e6, double(copy_ns - t[PartMutex]) / 1e6);
+    }
+    return true;
 }
 
 void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size,
@@ -1250,15 +1525,7 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
                                           at_start.data() + copy.dstOffset, copy.size);
         }
     }
-    const auto write_run = [](void* context, VAddr guest, const u8* src, u64 bytes) {
-        BbFreeCheck::Check(guest, bytes, src, BbFreeCheck::BufferDownload);
-        u32 first = 0;
-        std::memcpy(&first, src, std::min<u64>(bytes, sizeof(first)));
-        BbClobber::NoteWrite(guest, first, u32(std::min<u64>(bytes, 0xffffffffu)),
-                             BbClobber::BufferDownload);
-        static_cast<Core::MemoryManager*>(context)->TryWriteBacking(std::bit_cast<u8*>(guest), src,
-                                                                    bytes);
-    };
+    const auto write_run = &WriteReadbackRun;
     const auto write_range = [&](VAddr guest, const u8* src, u64 bytes, const u8* start) {
         const u64 kept = PageManager::WriteReadback(guest, src, start, bytes, write_run, memory);
         readback_kept_bytes.fetch_add(kept, std::memory_order_relaxed);
@@ -1300,7 +1567,7 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     }
     const bool write_done = write_tick != 0 && scheduler.IsFree(write_tick);
     bool fast = false;
-    static FastReadback readback{instance};
+    auto& readback = GetFastReadback(instance);
     if (write_tick != 0 && readback.Available() && !BbToggle::Disabled(BbToggle::ReadbackQueue)) {
         if (!write_done) {
             WaitWatch::Scope wait{"the GPU work a readback downloads"};
@@ -1341,14 +1608,15 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     if (auto* log = Readbacks()) {
         const auto now = std::chrono::steady_clock::now();
         std::scoped_lock lk{log->mutex};
-        std::fprintf(log->file, "%.4f,%s,%#llx,%llu,%llu,%zu,%d,%.3f,%lld,%d,%d\n",
+        std::fprintf(log->file,
+                     "%.4f,%s,%#llx,%llu,%llu,%zu,%d,%.3f,%lld,%d,%d,%.3f,%.3f,0,0.000,0.000\n",
                      std::chrono::duration<double>(now - log->start).count(), readback_requester,
                      (unsigned long long)device_addr, (unsigned long long)(size >> 10),
                      (unsigned long long)(total_size_bytes >> 10), copies.size(),
                      readback_is_write ? 1 : 0,
                      std::chrono::duration<double, std::milli>(now - wait_start).count(),
                      write_tick ? (long long)(tick_before - write_tick) : -1LL, write_done ? 1 : 0,
-                     fast ? 1 : 0);
+                     fast ? 1 : 0, readback_queue_ms, readback_drain_ms);
         if (!write_done && write_tick != 0) {
             // The GPU-written bindings this readback waited for (newest first).
             const u64 n = written_head.load();
@@ -1567,6 +1835,8 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     if (GuestInPlace()) {
         BbStats::bound_vram_bytes.fetch_add(size, std::memory_order_relaxed);
     }
+    // deck (BB_READBACK_DIRECT): until the write's range and tick are noted below.
+    const GpuWriteSetup::Scope write_setup{gpu_write_setup, is_written};
     SynchronizeMemory(arena, device_addr, size, is_written, is_texel_buffer);
     if (stats) {
         auto& region = Stats().regions[RegionKey(device_addr)];
@@ -1763,8 +2033,10 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
             const auto* new_arena =
                 &arenas.emplace_back(instance, base_block << block_shift,
                                      num_pages << ARENA_PAGE_BITS, MemoryType::Sparse);
-            address_space[first_page] = new_arena;
-            address_space[last_page] = new_arena;
+            // deck: released to faulting threads (TryDirectReadback), here and below.
+            const Buffer* made = new_arena;
+            std::atomic_ref{address_space[first_page]}.store(made, std::memory_order_release);
+            std::atomic_ref{address_space[last_page]}.store(made, std::memory_order_release);
         }
         return address_space[first_page];
     }
@@ -1778,6 +2050,8 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
     const u64 base_block = first_addr >> block_shift;
     const u64 total_size = first_size + last_size;
     const u64 end_block = (first_addr + total_size) >> block_shift;
+    // deck (BB_READBACK_DIRECT): bound to the old arenas' memory by the next submission only.
+    arena_replaced_tick.store(scheduler.CurrentTick(), std::memory_order_release);
     auto* new_arena = &arenas.emplace_back(instance, first_addr, total_size, MemoryType::Sparse);
     auto* bind = BindsForArena(new_arena);
     resident_ranges.ForEachInRange(base_block, end_block, [&](const Backing& backing) {
@@ -1791,13 +2065,16 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
         });
     });
 
+    const Buffer* replacement = new_arena;
     u64 base_page = first_addr >> ARENA_PAGE_BITS;
     for (u32 page = 0; page < (first_size >> ARENA_PAGE_BITS); ++page) {
-        address_space[base_page + page] = new_arena;
+        std::atomic_ref{address_space[base_page + page]}.store(replacement,
+                                                               std::memory_order_release);
     }
     base_page = last_page;
     for (u32 page = 0; page < (last_size >> ARENA_PAGE_BITS); ++page) {
-        address_space[base_page + page] = new_arena;
+        std::atomic_ref{address_space[base_page + page]}.store(replacement,
+                                                               std::memory_order_release);
     }
     return new_arena;
 }
@@ -3020,6 +3297,57 @@ void BufferCache::Maintain() {
                         waits / 5.0, double(prewait_ns.exchange(0)) / 1e6 / double(waits),
                         prewait_flushes.exchange(0) / 5.0);
         }
+        // deck: what a readback by the GPU command thread makes the faulting thread wait for.
+        if (const u64 n = queued_readbacks.exchange(0, std::memory_order_relaxed)) {
+            const auto each = [n](std::atomic<u64>& ns) {
+                return double(ns.exchange(0, std::memory_order_relaxed)) / 1e6 / double(n);
+            };
+            const double queue = each(queued_queue_ns), drain = each(queued_drain_ns);
+            const double run = each(queued_run_ns), wake = each(queued_wake_ns);
+            std::printf("Readbacks by the GPU command thread (5 s): %.1f/s, ms each: queue %.3f, "
+                        "draw pipe drain %.3f, download %.3f, wake-up %.3f\n",
+                        n / 5.0, queue, drain, run, wake);
+        }
+        // deck (BB_READBACK_DIRECT)
+        if (ReadbackDirectEnabled()) {
+            std::array<u64, NumRefusals> refused{};
+            for (u32 i = 0; i < NumRefusals; ++i) {
+                refused[i] = direct_refusals[i].exchange(0, std::memory_order_relaxed);
+            }
+            const u64 n = direct_readbacks.exchange(0, std::memory_order_relaxed);
+            const u64 ns = direct_ns.exchange(0, std::memory_order_relaxed);
+            std::printf("Direct readbacks (5 s): %.1f/s, %.3f ms each; left to the GPU command "
+                        "thread/s: little stack %.1f, write being bound %.1f, unknown write %.1f, "
+                        "GPU not done %.1f, copy failed %.1f, page changed %.1f\n",
+                        n / 5.0, n ? double(ns) / 1e6 / double(n) : 0.0,
+                        refused[RefusedStack] / 5.0, refused[RefusedSetup] / 5.0,
+                        refused[RefusedUnknown] / 5.0, refused[RefusedBusy] / 5.0,
+                        refused[RefusedCopy] / 5.0, refused[RefusedChanged] / 5.0);
+            // deck: where each direct readback's time went (docs/deck/03-direct-readback.md).
+            std::array<double, NumParts> part{};
+            for (u32 i = 0; i < NumParts; ++i) {
+                const u64 part_ns = direct_part_ns[i].exchange(0, std::memory_order_relaxed);
+                part[i] = n ? double(part_ns) / 1e6 / double(n) : 0.0;
+            }
+            const u64 ahead = direct_ahead.exchange(0, std::memory_order_relaxed);
+            const u64 slow = direct_slow.exchange(0, std::memory_order_relaxed);
+            const u64 slowest = direct_max_ns.exchange(0, std::memory_order_relaxed);
+            const u64 preempted = direct_preempted.exchange(0, std::memory_order_relaxed);
+            const u64 switched = direct_switched.exchange(0, std::memory_order_relaxed);
+            const auto share = [n](u64 count) {
+                return n ? 100.0 * double(count) / double(n) : 0.0;
+            };
+            std::printf("Direct readback parts (5 s), ms each: readback mutex %.3f (%.2f threads "
+                        "ahead), region lock %.3f, run list %.3f, GPU check %.3f, copy %.3f, "
+                        "finish: region lock %.3f, run list lock %.3f, write and open %.3f; "
+                        "slowest %.1f ms, %.1f/s over 2 ms; thread preempted in %.1f%%, "
+                        "slept in %.1f%%\n",
+                        part[PartMutex], n ? double(ahead) / double(n) : 0.0, part[PartBegin],
+                        part[PartRunList], part[PartGpuCheck], part[PartCopy],
+                        part[PartFinishRegion], part[PartFinishRanges], part[PartFinishWrite],
+                        double(slowest) / 1e6, slow / 5.0, share(preempted), share(switched));
+        }
+        BbStats::ReportProtect(); // deck: protection changes by cause and thread
         // NHL 19 (BB_COPY_BESIDE_GPU): copies onto GPU-written pages done without a fault.
         const u64 beside = beside_copies.exchange(0, std::memory_order_relaxed);
         const u64 beside_over = beside_over_gpu.exchange(0, std::memory_order_relaxed);

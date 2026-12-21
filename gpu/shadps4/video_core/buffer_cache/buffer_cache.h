@@ -345,6 +345,10 @@ private:
     void DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size,
                         ReadFaultDownload* read_fault = nullptr);
 
+    /// deck (BB_READBACK_DIRECT): a write fault on a page whose GPU writes are all finished: reads the
+    /// page back on the faulting thread. False: nothing was done, the GPU command thread must.
+    bool TryDirectReadback(VAddr device_addr, u64 size, const char* requester);
+
     /// gpu_modified_ranges.Intersects under gpu_ranges_mutex (other threads write the ranges).
     bool GpuRangesIntersect(VAddr addr, u64 size) const;
 

@@ -82,6 +82,9 @@ echo "Game profile: $BB_GAME_PROFILE ($title $app_version), modules: $modules"
 #    (BB_READ_STEP: the game's fence checks no longer wait for the GPU).
 #  - 60 FPS throughout at a 60 Hz vblank (BB_FLIP_RATE=-1: the game's own 30 in matches).
 #  - its own intro videos; command-buffer copies left to the runtime's default (as on Windows).
+#  - pages rewritten every frame stay writable and are uploaded once a frame (BB_HOT_PAGES=2,
+#    docs/deck/07-hot-pages.md; Steam Deck 2026-12-20: protection calls a third, typical frames
+#    3-4 ms faster, nothing wrong seen). Linux only so far: not tested on Windows.
 if [[ $BB_GAME_PROFILE == nhl19 ]]; then
     # Overtime online (BB_ONLINE_PROFILE=overtime): the Overtime servers (BB_OVERTIME_HOST, default
     # ot.puckpeak.com) with the Overtime patch set (patches.py reads the same variables).
@@ -93,7 +96,8 @@ if [[ $BB_GAME_PROFILE == nhl19 ]]; then
     export BB_WRITE_STEP_SITES=${BB_WRITE_STEP_SITES:-2996436,299643b,2996440,2996445,2996469,299646e}
     export BB_FLIP_RATE=${BB_FLIP_RATE:-0} BB_VBLANK_HZ=${BB_VBLANK_HZ:-60} BB_Z16S8_AS_D16=${BB_Z16S8_AS_D16:-1}
     export BB_SKIP_MOVIES=${BB_SKIP_MOVIES:-0}
-    echo "NHL 19: readbacks $BB_READBACKS (linear $BB_READBACK_LINEAR), write windows $BB_WRITE_WINDOW, pre-upload $BB_PREUPLOAD, flip rate $BB_FLIP_RATE, online server ${BB_ONLINE_SERVER:-none}"
+    export BB_HOT_PAGES=${BB_HOT_PAGES:-2}
+    echo "NHL 19: readbacks $BB_READBACKS (linear $BB_READBACK_LINEAR), write windows $BB_WRITE_WINDOW, pre-upload $BB_PREUPLOAD, hot pages $BB_HOT_PAGES, flip rate $BB_FLIP_RATE, online server ${BB_ONLINE_SERVER:-none}"
 fi
 # ufc3: the fight scene renders black without precise readbacks of linear images (the same as
 # shadPS4 issue #4375 for UFC 4, same engine); both are defaults for this game.

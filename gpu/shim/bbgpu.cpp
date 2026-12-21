@@ -14,7 +14,9 @@
 #include "bbport_clobber.h"
 #include "bbport_toggles.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <unordered_map> // deck: protection change samples
 #include <condition_variable>
 #include <boost/asio/io_context.hpp>
 #include "common/polyfill_thread.h"
@@ -223,9 +225,108 @@ void AddressSpace::Protect(VAddr virtual_addr, u64 size, MemoryPermission perms)
         BbStats::protect_revoke_calls.fetch_add(1, std::memory_order_relaxed);
         BbStats::protect_revoke_pages.fetch_add(pages, std::memory_order_relaxed);
     }
+    // deck: counted by cause and thread (BbStats::ReportProtect).
+    const auto started = BbStats::enabled ? std::chrono::steady_clock::now()
+                                          : std::chrono::steady_clock::time_point{};
     runtime_memory_gpu_protect(virtual_addr, size, True(perms & MemoryPermission::Read),
                                True(perms & MemoryPermission::Write));
+    if (BbStats::enabled) {
+        const auto* rasterizer = Memory::Instance()->GetRasterizer();
+        BbStats::NoteProtect(
+            virtual_addr / 4096, pages, !True(perms & MemoryPermission::Write),
+            rasterizer && rasterizer->IsGpuSideThread(),
+            u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - started)
+                    .count()));
+    }
 }
+} // namespace Core
+
+// deck (BB_FRAME_STATS): protection changes by cause and thread, and how often the same pages are
+// watched for writes again. Pages are sampled (1 in 64 page numbers) to keep this cheap.
+namespace BbStats {
+namespace {
+struct ProtectTally {
+    std::atomic<u64> calls{0}, pages{0}, ns{0};
+};
+std::array<std::array<ProtectTally, 2>, NumProtectCauses> protect_tallies; // [cause][gpu side]
+std::atomic<u64> revoke_ns{0}, revoke_calls{0}, grant_ns{0}, grant_calls{0};
+constexpr u64 SampleEvery = 64;
+std::mutex sample_mutex;
+std::unordered_map<u64, u32> rewatched; // sampled page -> times watched for writes again
+} // namespace
+
+void NoteProtect(u64 first_page, u64 pages, bool revokes_write, bool gpu_side, u64 ns) {
+    const unsigned cause = protect_cause < NumProtectCauses ? protect_cause : CauseOther;
+    auto& tally = protect_tallies[cause][gpu_side ? 1 : 0];
+    tally.calls.fetch_add(1, std::memory_order_relaxed);
+    tally.pages.fetch_add(pages, std::memory_order_relaxed);
+    tally.ns.fetch_add(ns, std::memory_order_relaxed);
+    (revokes_write ? revoke_ns : grant_ns).fetch_add(ns, std::memory_order_relaxed);
+    (revokes_write ? revoke_calls : grant_calls).fetch_add(1, std::memory_order_relaxed);
+    // GPU-side threads only: the map allocates, and other threads may be in a fault handler.
+    if (gpu_side && (cause == CauseUploadReprotect || cause == CauseTextureWatch)) {
+        const u64 first = (first_page + SampleEvery - 1) / SampleEvery * SampleEvery;
+        if (first < first_page + pages) {
+            std::scoped_lock lk{sample_mutex};
+            for (u64 page = first; page < first_page + pages; page += SampleEvery) {
+                ++rewatched[page];
+            }
+        }
+    }
+}
+
+void ReportProtect() {
+    if (!enabled) {
+        return;
+    }
+    static constexpr const char* Names[NumProtectCauses] = {
+        "upload re-watch", "game write open", "GPU data hidden", "GPU data shown",
+        "texture watch",   "texture unwatch", "other"};
+    std::string line;
+    char part[160];
+    for (unsigned cause = 0; cause < NumProtectCauses; ++cause) {
+        u64 v[2][3];
+        for (unsigned side = 0; side < 2; ++side) {
+            auto& t = protect_tallies[cause][side];
+            v[side][0] = t.calls.exchange(0, std::memory_order_relaxed);
+            v[side][1] = t.pages.exchange(0, std::memory_order_relaxed);
+            v[side][2] = t.ns.exchange(0, std::memory_order_relaxed);
+        }
+        if (v[0][0] + v[1][0] == 0) {
+            continue;
+        }
+        std::snprintf(part, sizeof(part), "%s%s %.0f/%.0f/%.1f | %.0f/%.0f/%.1f",
+                      line.empty() ? "" : "; ", Names[cause], v[1][0] / 5.0, v[1][1] / 5.0,
+                      v[1][2] / 5e6, v[0][0] / 5.0, v[0][1] / 5.0, v[0][2] / 5e6);
+        line += part;
+    }
+    const u64 rn = revoke_ns.exchange(0), rc = revoke_calls.exchange(0);
+    const u64 gn = grant_ns.exchange(0), gc = grant_calls.exchange(0);
+    std::printf("Protection changes (5 s), per s calls/pages/ms, GPU side | game threads: %s; "
+                "us each: removing write %.1f, adding it %.1f\n",
+                line.c_str(), rc ? rn / 1e3 / double(rc) : 0.0, gc ? gn / 1e3 / double(gc) : 0.0);
+    std::unordered_map<u64, u32> seen;
+    {
+        std::scoped_lock lk{sample_mutex};
+        seen.swap(rewatched);
+    }
+    u64 total = 0, every_frame = 0, once = 0;
+    for (const auto& [page, count] : seen) {
+        total += count;
+        every_frame += count >= 100; // ~20/s: about every other frame or more
+        once += count == 1;
+    }
+    std::printf("Pages watched again by the GPU side (5 s, 1 in %llu sampled): %zu pages, "
+                "%.1f times each; %.0f%% 100+ times, %.0f%% once\n",
+                (unsigned long long)SampleEvery, seen.size(),
+                seen.empty() ? 0.0 : double(total) / double(seen.size()),
+                seen.empty() ? 0.0 : 100.0 * double(every_frame) / double(seen.size()),
+                seen.empty() ? 0.0 : 100.0 * double(once) / double(seen.size()));
+}
+} // namespace BbStats
+
+namespace Core {
 boost::icl::interval_set<VAddr> AddressSpace::GetUsableRegions() {
     boost::icl::interval_set<VAddr> set;
     set += boost::icl::interval<VAddr>::right_open(0x10'0000'0000ULL, 0xfc'0000'0000ULL);

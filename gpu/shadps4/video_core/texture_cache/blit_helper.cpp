@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
@@ -15,6 +16,7 @@
 namespace VideoCore {
 
 static vk::SampleCountFlagBits ToSampleCount(u32 num_samples) {
+    num_samples = Vulkan::LiverpoolToVK::HostSamples(num_samples); // deck: BB_MSAA_SAMPLES
     switch (num_samples) {
     case 1:
         return vk::SampleCountFlagBits::e1;

@@ -95,7 +95,7 @@ cp out/gpu/nhl-launcher out/nhl-launcher
 # GPU regressions run serially under ufc3-build's machine-wide lock; no game is launched.
 if [[ ${1:-} == --gpu-tests ]]; then
     gpu_tests=(copy-bounds motion-history motion-shader ui-composition label-guard
-               write-window-merge page-watch-perms settings scene-resolution taa-shader
+               write-window-merge page-watch-perms readback-guard settings scene-resolution taa-shader
                camera-motion upscaler-support)
     if (( $# > 1 )); then gpu_tests=("${@:2}"); fi
     gpu_targets=("${gpu_tests[@]/%/-test}")

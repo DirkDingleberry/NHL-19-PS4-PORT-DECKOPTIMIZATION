@@ -236,4 +236,33 @@ inline std::atomic<std::uint64_t> gpu_signal_faults{0};
 /// Protection changes: calls and pages, those removing write access (TLB shootdowns) apart.
 inline std::atomic<std::uint64_t> protect_calls{0}, protect_pages{0}, protect_revoke_calls{0},
     protect_revoke_pages{0};
+/// deck (BB_FRAME_STATS): what asked for a protection change, set by the caller for its thread.
+enum ProtectCause : unsigned {
+    CauseUploadReprotect, ///< buffer pages watched for writes again (after an upload)
+    CauseCpuWriteOpen,    ///< buffer pages opened for writes (the game wrote them)
+    CauseGpuWriteHide,    ///< pages the GPU wrote, closed to reads (precise readbacks)
+    CauseGpuDataOpen,     ///< those opened to reads again
+    CauseTextureWatch,    ///< texture cache: image pages watched
+    CauseTextureUnwatch,  ///< texture cache: image pages no longer watched
+    CauseOther,
+    NumProtectCauses
+};
+inline thread_local unsigned protect_cause = CauseOther;
+struct ProtectCauseScope {
+    unsigned saved;
+    explicit ProtectCauseScope(unsigned cause) : saved{protect_cause} {
+        protect_cause = cause;
+    }
+    ~ProtectCauseScope() {
+        protect_cause = saved;
+    }
+    ProtectCauseScope(const ProtectCauseScope&) = delete;
+    ProtectCauseScope& operator=(const ProtectCauseScope&) = delete;
+};
+/// Counts one protection change (AddressSpace::Protect, bbgpu.cpp); gpu_side: the GPU command
+/// thread or the draw recording thread.
+void NoteProtect(std::uint64_t first_page, std::uint64_t pages, bool revokes_write, bool gpu_side,
+                 std::uint64_t ns);
+/// Prints the 5 s "Protection changes" lines (BufferCache::Maintain).
+void ReportProtect();
 } // namespace BbStats

@@ -29,8 +29,13 @@ public:
 
     /// Returns true if a region has been modified from the CPU
     bool IsRegionCpuModified(VAddr query_cpu_addr, u64 query_size) noexcept {
+        const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
         return IteratePages<true>(
-            query_cpu_addr, query_size, [](RegionManager* manager, u64 offset, size_t size) {
+            query_cpu_addr, query_size, [frame](RegionManager* manager, u64 offset, size_t size) {
+                if (manager->HotRefreshDue(frame)) { // deck (BB_HOT_PAGES=2)
+                    std::scoped_lock lk{manager->lock};
+                    manager->RefreshHot(frame);
+                }
                 return manager->template IsRegionModified<Type::CPU>(offset, size);
             });
     }
@@ -123,6 +128,45 @@ public:
                             });
     }
 
+    /// deck (BB_READBACK_DIRECT): starts a readback of one page by a faulting thread. False when the
+    /// page is not GPU-modified (any more): it is CPU-modified now and nothing is left to do.
+    bool BeginDirectReadback(VAddr page) {
+        bool started = false;
+        IteratePages<false>(page, TRACKER_BYTES_PER_PAGE,
+                            [&started](RegionManager* manager, u64 offset, size_t size) {
+                                std::scoped_lock lk{manager->lock};
+                                if (manager->template IsRegionModified<Type::GPU>(offset, size)) {
+                                    manager->readback_guard.Begin(offset / TRACKER_BYTES_PER_PAGE);
+                                    started = true;
+                                    return;
+                                }
+                                manager->template ChangeRegionState<Type::CPU, true>(
+                                    manager->GetCpuAddr() + offset, size);
+                            });
+        return started;
+    }
+    /// deck (BB_READBACK_DIRECT): hands the page to the CPU once write_back() has put the GPU's bytes
+    /// into guest memory, all under the region lock: no other thread sees the page open before the
+    /// bytes are there, and no draw marks it in between. False (nothing changed, the page is still
+    /// protected) when a draw marked it since BeginDirectReadback or write_back() declined.
+    bool FinishDirectReadback(VAddr page, auto&& write_back) {
+        bool done = false;
+        IteratePages<false>(page, TRACKER_BYTES_PER_PAGE,
+                            [&](RegionManager* manager, u64 offset, size_t size) {
+                                std::scoped_lock lk{manager->lock};
+                                if (!manager->readback_guard.Finish(offset /
+                                                                    TRACKER_BYTES_PER_PAGE) ||
+                                    !write_back()) {
+                                    return;
+                                }
+                                const VAddr addr = manager->GetCpuAddr() + offset;
+                                manager->template ChangeRegionState<Type::GPU, false>(addr, size);
+                                manager->template ChangeRegionState<Type::CPU, true>(addr, size);
+                                done = true;
+                            });
+        return done;
+    }
+
     /// Removes all protection from a page and ensures GPU data has been flushed if requested
     void InvalidateRegion(VAddr cpu_addr, u64 size, auto&& on_flush) noexcept {
         IteratePages<false>(
@@ -150,8 +194,15 @@ public:
     /// Call 'func' for each CPU modified range and unmark those pages as CPU modified
     void ForEachUploadRange(VAddr query_cpu_range, u64 query_size, bool is_written, auto&& func,
                             auto&& on_upload) {
+        const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
         IteratePages<true>(query_cpu_range, query_size,
-                           [&func, is_written](RegionManager* manager, u64 offset, size_t size) {
+                           [&func, is_written, frame](RegionManager* manager, u64 offset,
+                                                      size_t size) {
+                               // deck (BB_HOT_PAGES=2): hot pages are marked once a frame.
+                               if (manager->HotRefreshDue(frame)) {
+                                   std::scoped_lock lk{manager->lock};
+                                   manager->RefreshHot(frame);
+                               }
                                // bbport: read-only bindings skip the region lock when no page
                                // in range is CPU-modified. A guest write sets its bit in the
                                // fault handler before the store, and the draw that uses the
