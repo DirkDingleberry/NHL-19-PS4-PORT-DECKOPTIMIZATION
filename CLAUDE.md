@@ -65,7 +65,11 @@ Then the GPU (`docs/deck/08`-`10`): a GPU clock fixed by hand was much faster th
 one, which runs low while the GPU sits idle between submissions. `BB_EARLY_SUBMIT=2`, now the
 NHL 19 default on Linux, sends finished parts of a submission early: typical frames reach the
 60 Hz cap on the automatic clock. `BB_FUSE_MAD=1` (fused shader multiply-adds) gave no measurable
-gain and stays off. The heaviest scenes (4,000+ draws, cinematic shots) are still ~50 ms.
+gain and stays off. The heaviest scenes (4,000+ draws, mostly ~10 s of pregame) are ~46-52 ms.
+Then slow frames in play (`docs/deck/11`): camera cuts made ~16 MB of new image memory, and the
+kernel clearing it held readbacks 5-30 ms. `BB_VMA_DEDICATED_MB=32`, now the NHL 19 default on
+Linux, puts those images in shared blocks: frames over 50 ms 1.8% -> 0.8%, memory unchanged.
+Left: ~2% of frames over 33 ms, about half with over 4 ms of protection changes.
 
 Guest pages the GPU has cached are write-protected, and pages it has written are read-protected, so
 the game's next access faults and the port can synchronize.

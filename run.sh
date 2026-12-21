@@ -89,6 +89,10 @@ echo "Game profile: $BB_GAME_PROFILE ($title $app_version), modules: $modules"
 #    (BB_EARLY_SUBMIT=2, docs/deck/09-early-submit.md; Steam Deck 2026-12-20: typical frames at
 #    the 60 Hz cap on the automatic GPU clock, frames over 20 ms 47% -> 23%, visuals fine).
 #    Linux only so far: not tested on Windows.
+#  - images under 32 MB share VMA blocks instead of memory of their own (BB_VMA_DEDICATED_MB=32,
+#    docs/deck/11-heavy-frames.md; Steam Deck 2026-12-20: camera cuts no longer allocate ~16 MB,
+#    whose kernel clearing held readbacks 5-30 ms; frames over 50 ms 1.8% -> 0.8%, memory
+#    unchanged). Linux only so far: not tested on Windows.
 if [[ $BB_GAME_PROFILE == nhl19 ]]; then
     # Overtime online (BB_ONLINE_PROFILE=overtime): the Overtime servers (BB_OVERTIME_HOST, default
     # ot.puckpeak.com) with the Overtime patch set (patches.py reads the same variables).
@@ -100,8 +104,8 @@ if [[ $BB_GAME_PROFILE == nhl19 ]]; then
     export BB_WRITE_STEP_SITES=${BB_WRITE_STEP_SITES:-2996436,299643b,2996440,2996445,2996469,299646e}
     export BB_FLIP_RATE=${BB_FLIP_RATE:-0} BB_VBLANK_HZ=${BB_VBLANK_HZ:-60} BB_Z16S8_AS_D16=${BB_Z16S8_AS_D16:-1}
     export BB_SKIP_MOVIES=${BB_SKIP_MOVIES:-0}
-    export BB_HOT_PAGES=${BB_HOT_PAGES:-2} BB_EARLY_SUBMIT=${BB_EARLY_SUBMIT:-2}
-    echo "NHL 19: readbacks $BB_READBACKS (linear $BB_READBACK_LINEAR), write windows $BB_WRITE_WINDOW, pre-upload $BB_PREUPLOAD, hot pages $BB_HOT_PAGES, early submit $BB_EARLY_SUBMIT, flip rate $BB_FLIP_RATE, online server ${BB_ONLINE_SERVER:-none}"
+    export BB_HOT_PAGES=${BB_HOT_PAGES:-2} BB_EARLY_SUBMIT=${BB_EARLY_SUBMIT:-2} BB_VMA_DEDICATED_MB=${BB_VMA_DEDICATED_MB:-32}
+    echo "NHL 19: readbacks $BB_READBACKS (linear $BB_READBACK_LINEAR), write windows $BB_WRITE_WINDOW, pre-upload $BB_PREUPLOAD, hot pages $BB_HOT_PAGES, early submit $BB_EARLY_SUBMIT, dedicated image memory from $BB_VMA_DEDICATED_MB MB, flip rate $BB_FLIP_RATE, online server ${BB_ONLINE_SERVER:-none}"
 fi
 # ufc3: the fight scene renders black without precise readbacks of linear images (the same as
 # shadPS4 issue #4375 for UFC 4, same engine); both are defaults for this game.
