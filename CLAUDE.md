@@ -70,6 +70,12 @@ Then slow frames in play (`docs/deck/11`): camera cuts made ~16 MB of new image 
 kernel clearing it held readbacks 5-30 ms. `BB_VMA_DEDICATED_MB=32`, now the NHL 19 default on
 Linux, puts those images in shared blocks: frames over 50 ms 1.8% -> 0.8%, memory unchanged.
 Left: ~2% of frames over 33 ms, about half with over 4 ms of protection changes.
+Then CPU and power (`docs/deck/12`): protection changes are not the cause of slow stretches; they
+are GPU-bound, and the 15 W limit trades CPU power against GPU clock. `BB_POWER_STATS`,
+`BB_THREAD_CPU` and `BB_PROFILE=1` (perf sampling) log power, CPU per thread and hot code. The
+game's four job threads poll an empty queue 250 us before sleeping; `BB_JOB_SPIN_US=50`, now the
+NHL 19 default on Linux, cut frames over 20 ms in play by a third to a half. 0 darkened the ice's
+skate marks: the ice is the visual check for any change to job timing.
 
 Guest pages the GPU has cached are write-protected, and pages it has written are read-protected, so
 the game's next access faults and the port can synchronize.

@@ -93,6 +93,11 @@ echo "Game profile: $BB_GAME_PROFILE ($title $app_version), modules: $modules"
 #    docs/deck/11-heavy-frames.md; Steam Deck 2026-12-20: camera cuts no longer allocate ~16 MB,
 #    whose kernel clearing held readbacks 5-30 ms; frames over 50 ms 1.8% -> 0.8%, memory
 #    unchanged). Linux only so far: not tested on Windows.
+#  - the game's job workers poll an empty queue at most 50 us before they sleep, not 250 us
+#    (BB_JOB_SPIN_US=50, docs/deck/12-slow-stretches.md; Steam Deck 2026-12-21: workers ~0.35 of
+#    a core less, frames over 20 ms at 1,000-2,500 draws down by a third to a half, visuals fine.
+#    0 darkened the skate marks on the ice and was slower). BB_JOB_SPIN_US=off: the game's 250 us.
+#    Linux only so far: not tested on Windows.
 if [[ $BB_GAME_PROFILE == nhl19 ]]; then
     # Overtime online (BB_ONLINE_PROFILE=overtime): the Overtime servers (BB_OVERTIME_HOST, default
     # ot.puckpeak.com) with the Overtime patch set (patches.py reads the same variables).
@@ -105,7 +110,8 @@ if [[ $BB_GAME_PROFILE == nhl19 ]]; then
     export BB_FLIP_RATE=${BB_FLIP_RATE:-0} BB_VBLANK_HZ=${BB_VBLANK_HZ:-60} BB_Z16S8_AS_D16=${BB_Z16S8_AS_D16:-1}
     export BB_SKIP_MOVIES=${BB_SKIP_MOVIES:-0}
     export BB_HOT_PAGES=${BB_HOT_PAGES:-2} BB_EARLY_SUBMIT=${BB_EARLY_SUBMIT:-2} BB_VMA_DEDICATED_MB=${BB_VMA_DEDICATED_MB:-32}
-    echo "NHL 19: readbacks $BB_READBACKS (linear $BB_READBACK_LINEAR), write windows $BB_WRITE_WINDOW, pre-upload $BB_PREUPLOAD, hot pages $BB_HOT_PAGES, early submit $BB_EARLY_SUBMIT, dedicated image memory from $BB_VMA_DEDICATED_MB MB, flip rate $BB_FLIP_RATE, online server ${BB_ONLINE_SERVER:-none}"
+    export BB_JOB_SPIN_US=${BB_JOB_SPIN_US:-50}
+    echo "NHL 19: readbacks $BB_READBACKS (linear $BB_READBACK_LINEAR), write windows $BB_WRITE_WINDOW, pre-upload $BB_PREUPLOAD, hot pages $BB_HOT_PAGES, early submit $BB_EARLY_SUBMIT, dedicated image memory from $BB_VMA_DEDICATED_MB MB, job spin $BB_JOB_SPIN_US us, flip rate $BB_FLIP_RATE, online server ${BB_ONLINE_SERVER:-none}"
 fi
 # ufc3: the fight scene renders black without precise readbacks of linear images (the same as
 # shadPS4 issue #4375 for UFC 4, same engine); both are defaults for this game.

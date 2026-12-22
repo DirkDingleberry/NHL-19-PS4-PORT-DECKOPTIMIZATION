@@ -550,6 +550,7 @@ void runtime_wait_note(int kind, uint64_t ns) {
     atomic_fetch_add(&wait_sites_dropped, 1);
 }
 void runtime_wait_report(double frames) {
+    runtime_jobspin_report(); /* deck */
     sample_start();
     sample_report();
     const uint64_t dropped=atomic_exchange(&wait_sites_dropped, 0);

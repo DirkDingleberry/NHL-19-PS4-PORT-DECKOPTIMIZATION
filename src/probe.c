@@ -958,6 +958,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr);
+    runtime_jobspin_init(image, size); /* deck */
     if (!cpu_only) bbgpu_patch_image(image, size);
 #ifdef _WIN32
     /* Guest code reads its TCB with `mov rax, gs:[0]` (link_modules.py rewrote fs:[0]); on Windows GS

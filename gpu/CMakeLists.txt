@@ -336,6 +336,21 @@ add_executable(readback-guard-test EXCLUDE_FROM_ALL ../tests/test_readback_guard
 target_compile_options(readback-guard-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(readback-guard-test PRIVATE ..)
 target_link_libraries(readback-guard-test PRIVATE -pthread)
+# deck: GPU clock and power sampling (BB_FRAME_STATS) against a fake amdgpu sysfs folder.
+add_executable(power-stats-test EXCLUDE_FROM_ALL ../tests/test_power_stats.cpp shim/bbport_power.cpp)
+target_compile_options(power-stats-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(power-stats-test PRIVATE ..)
+target_link_libraries(power-stats-test PRIVATE -pthread)
+# deck: CPU time per thread (BB_FRAME_STATS).
+add_executable(thread-cpu-test EXCLUDE_FROM_ALL ../tests/test_thread_cpu.cpp shim/bbport_thread_cpu.cpp)
+target_compile_options(thread-cpu-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(thread-cpu-test PRIVATE ..)
+target_link_libraries(thread-cpu-test PRIVATE -pthread)
+# deck: BB_PROFILE, per-thread CPU sampling (perf_event_open).
+add_executable(profile-test EXCLUDE_FROM_ALL ../tests/test_profile.cpp shim/bbport_profile.cpp)
+target_compile_options(profile-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(profile-test PRIVATE ..)
+target_link_libraries(profile-test PRIVATE -pthread)
 add_executable(settings-test EXCLUDE_FROM_ALL ../tests/test_settings.cpp shim/bbport_settings.cpp)
 target_compile_options(settings-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(settings-test PRIVATE .. shim)

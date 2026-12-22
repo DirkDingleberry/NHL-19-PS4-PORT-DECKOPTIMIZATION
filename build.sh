@@ -96,7 +96,7 @@ cp out/gpu/nhl-launcher out/nhl-launcher
 if [[ ${1:-} == --gpu-tests ]]; then
     gpu_tests=(copy-bounds motion-history motion-shader ui-composition label-guard
                write-window-merge page-watch-perms readback-guard settings scene-resolution taa-shader
-               camera-motion upscaler-support fuse-mad)
+               camera-motion upscaler-support fuse-mad power-stats thread-cpu profile)
     if (( $# > 1 )); then gpu_tests=("${@:2}"); fi
     gpu_targets=("${gpu_tests[@]/%/-test}")
     ninja -C out/gpu "${gpu_targets[@]}"
@@ -156,6 +156,9 @@ if [[ ${1:-} == --test ]]; then
     out/deterministic-fp-test
     "$CC" -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -I. -Isrc tests/test_content.c src/runtime_content.c -o out/content-test
     out/content-test
+    # deck: BB_JOB_SPIN_US, the NHL 19 job workers' polling limit, on a synthetic image.
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -I. -Isrc tests/test_jobspin.c src/runtime_jobspin.c -o out/jobspin-test
+    out/jobspin-test
     # UFC-82: the .trp parser on a synthetic file and trophies.json (bbgpu stubbed in the test).
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_trophy.c src/runtime_trophy.c src/platform/platform_posix.c -o out/trophy-test
     out/trophy-test

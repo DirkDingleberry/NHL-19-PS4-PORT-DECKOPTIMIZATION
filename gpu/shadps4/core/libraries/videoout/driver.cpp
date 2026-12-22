@@ -21,6 +21,9 @@ extern "C" __declspec(dllimport) int __stdcall K32GetProcessMemoryInfo(void* pro
 #include "bbport_timeline.h"
 #include "bbport_toggles.h"
 #include "bbport_heap_sites.h"
+#include "bbport_power.h"
+#include "bbport_thread_cpu.h"
+#include "bbport_profile.h"
 #include "bbport_wait_trace.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "common/debug.h"
@@ -406,6 +409,10 @@ void VideoOutDriver::Flip(const Request& req) {
     // bbport: BB_FRAME_STATS=1 prints flip rate and frame time spread every 5 seconds.
     static const bool frame_stats = EmulatorSettingsImpl::Flag("BB_FRAME_STATS", false);
     if (frame_stats) {
+        static const bool power_stats = BbPower::Start();  // deck: GPU clock and power
+        (void)power_stats;
+        static const bool profile = BbProfile::Start();  // deck: BB_PROFILE
+        (void)profile;
         using Clock = std::chrono::steady_clock;
         static Clock::time_point window_start = Clock::now(), last = window_start;
         static u32 frames;
@@ -512,7 +519,8 @@ void VideoOutDriver::Flip(const Request& req) {
                                    "images,image_mb,buffer_mb,protect_ms,resident_ms,create_ms,"
                                    "refresh_ms,write_fault_ms,read_faults,guest_copy_mb,draws,"
                                    "dispatches,submissions,compiles,preupload_mb,kernel_ms,alloc_mb,"
-                                   "free_mb\n");
+                                   "free_mb,gpu_mhz,sclk_mhz,gpu_busy,apu_w,hwmon_w,cpu_w,gpu_w,"
+                                   "soc_w,cpu_mhz,gpu_temp_c\n");
             }
             return file;
         }();
@@ -530,7 +538,7 @@ void VideoOutDriver::Flip(const Request& req) {
             };
             std::fprintf(frame_log,
                          "%.4f,%.2f,%.2f,%.2f,%.2f,%llu,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%llu,"
-                         "%.2f,%llu,%llu,%llu,%llu,%.2f,%.2f,%.1f,%.1f\n",
+                         "%.2f,%llu,%llu,%llu,%llu,%.2f,%.2f,%.1f,%.1f",
                          std::chrono::duration<double>(now - log_start).count(), frame_ms,
                          delta(present, log_present) / 1e6, delta(tick, log_tick) / 1e6,
                          last_gpu_ns ? (gpu_ns - last_gpu_ns) / 1e6 : 0.0,
@@ -549,6 +557,16 @@ void VideoOutDriver::Flip(const Request& req) {
                          last_gpu_ns ? (sys_us - last_sys) / 1e3 : 0.0,
                          delta(BbStats::device_alloc_bytes.load(), log_alloc) / 1e6,
                          delta(BbStats::device_free_bytes.load(), log_free) / 1e6);
+            // deck: GPU clock and power over this frame (bbport_power.h); 0 where not sampled.
+            static BbPower::Snapshot power_last = BbPower::Read();
+            static double power[BbPower::FieldCount];
+            BbPower::Means(BbPower::Read(), power_last, power);
+            std::fprintf(frame_log, ",%.0f,%.0f,%.0f,%.2f,%.2f,%.2f,%.2f,%.2f,%.0f,%.1f\n",
+                         power[BbPower::GpuMhz], power[BbPower::SclkMhz], power[BbPower::BusyPct],
+                         power[BbPower::SocketMw] / 1000.0, power[BbPower::HwmonMw] / 1000.0,
+                         power[BbPower::CpuMw] / 1000.0, power[BbPower::GfxMw] / 1000.0,
+                         power[BbPower::SocMw] / 1000.0, power[BbPower::CpuMhz],
+                         power[BbPower::GpuTempCenti] / 100.0);
             static u32 unflushed = 0;
             if (++unflushed >= 120) {
                 std::fflush(frame_log);
@@ -620,6 +638,9 @@ void VideoOutDriver::Flip(const Request& req) {
             }
             Vulkan::Breadcrumbs::PrintProgress();
             PrintMemory();
+            BbPower::Report(window);  // deck
+            BbThreadCpu::Report(window);  // deck
+            BbProfile::Report(window);    // deck
             if (const u64 in_place = BbStats::bound_in_place_bytes.exchange(0)) {
                 std::printf("Buffer bindings: %.1f MB/frame in place (%.1f GPU-written), %.1f MB/frame "
                             "VRAM copies\n",

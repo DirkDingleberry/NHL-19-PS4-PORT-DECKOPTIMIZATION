@@ -111,6 +111,9 @@ void runtime_ui_report(void);
  * into scePthreadMutexTrylock/Lock (0: off). */
 extern uintptr_t runtime_appearance_try_site, runtime_appearance_lock_site;
 void runtime_appearance_init(const unsigned char *image, uint64_t size);
+/* deck (NHL 19): BB_JOB_SPIN_US, the job workers' polling limit (runtime_jobspin.c). */
+void runtime_jobspin_init(unsigned char *image, uint64_t size);
+void runtime_jobspin_report(void);
 void runtime_appearance_before_lock(const void *mutex, uintptr_t site);
 /* Before the lock of the pool at `pool` (its this): one of these roles (tests call it directly). */
 enum { RUNTIME_APPEARANCE_PUBLISH, RUNTIME_APPEARANCE_TAKE, RUNTIME_APPEARANCE_RETIRE };
