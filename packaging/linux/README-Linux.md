@@ -1,11 +1,10 @@
-# NHL 19 native PC port — Linux (test build)
+# NHL 19 native PC port — Linux, Steam Deck optimization
 
 This package runs **EA SPORTS NHL 19** (PlayStation 4, `CUSA11126`, update **1.60**) as a native
-Linux program. It is built from the [NHL 19 port](https://github.com/thegh0sts/NHL-19-PS4-PORT-WINDOWS)
-and **contains no game files**: you need your own PS4 copy of the game, dumped from your own console.
-
-This Linux build is a **test**: the developer has no Linux PC, so it has only been compiled. Please
-report how it went, even if it worked.
+Linux program. It is DirkDingleberry's Steam Deck optimization of the Linux build of
+[thegh0sts' NHL 19 port](https://github.com/thegh0sts/NHL-19-PS4-PORT-WINDOWS), tested on a Steam
+Deck, and **contains no game files**: you need your own PS4 copy of the game, dumped from your own
+console.
 
 ## Requirements
 
@@ -31,8 +30,8 @@ Without the window (a terminal, or a launcher of your own):
 The first start prepares the game (a minute or so), and the first match builds the shader cache,
 so its loading screen can take a minute or two.
 
-On a Steam Deck, adding the AppImage to Steam as a non-Steam game should let you play it in game
-mode (not tested yet).
+On a Steam Deck, add the AppImage to Steam as a non-Steam game to play it in game mode. Extra
+`BB_*` settings for testing go in its launch options, before `%command%`.
 
 ## In game
 
